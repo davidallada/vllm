@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
+import torch
 import torch.nn as nn
+from safetensors.torch import save_file
 
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
+from vllm.model_executor.model_loader.weight_utils import (
+    filter_safetensors_files_by_weight_name,
+)
 from vllm.models.deepseek_v4.nvidia import dspark as dsv4_dspark
 from vllm.models.deepseek_v4.nvidia.dspark import (
     DSparkDeepseekV4ForCausalLM as V4Nvidia,
@@ -204,3 +209,63 @@ def test_deepseek_v32_quant_config_sees_fused_qkv_a_proj(
     mapping = built.value.args[0]
     assert mapping["fused_qkv_a_proj"] == ["q_a_proj", "kv_a_proj_with_mqa"]
     assert mapping["wk_weights_proj"] == ["wk", "weights_proj"]
+
+
+DRAFT_NAMES = [
+    "mtp.0.attn.wkv.weight",
+    "mtp.2.ffn.experts.7.w1.weight",
+    "mtp.2.norm.weight",
+    "mtp.0.main_proj.weight",
+    "mtp.2.confidence_head.weight",
+    "context_wkv_proj.weight",
+]
+TARGET_NAMES = [
+    "layers.3.ffn.experts.0.w1.weight",
+    "embed.weight",
+    "head.weight",
+    "norm.weight",
+    "hc_head_fn",
+]
+
+
+def _draft_stub(confidence_head: object | None):
+    """Bind the real name rules to a stub so the full model is never built."""
+    stub = SimpleNamespace(model=SimpleNamespace(confidence_head=confidence_head))
+    for method in ("_remap_dspark_name", "is_unused_checkpoint_weight"):
+        setattr(stub, method, MethodType(getattr(V4Nvidia, method), stub))
+    return stub
+
+
+@pytest.mark.cpu_test
+def test_dspark_unused_checkpoint_weight_names():
+    draft = _draft_stub(confidence_head=object())
+
+    assert not any(draft.is_unused_checkpoint_weight(n) for n in DRAFT_NAMES)
+    assert all(draft.is_unused_checkpoint_weight(n) for n in TARGET_NAMES)
+
+
+@pytest.mark.cpu_test
+def test_dspark_confidence_head_is_unused_when_absent():
+    draft = _draft_stub(confidence_head=None)
+
+    assert draft.is_unused_checkpoint_weight("mtp.2.confidence_head.weight")
+    assert not draft.is_unused_checkpoint_weight("mtp.2.norm.weight")
+
+
+@pytest.mark.cpu_test
+def test_dspark_shard_filter_keeps_only_draft_shards(tmp_path):
+    layout = [
+        ["embed.weight", "layers.0.attn.wq_a.weight"],
+        ["mtp.0.attn.wkv.weight", "mtp.1.norm.weight"],
+        ["head.weight", "mtp.2.ffn.experts.0.w2.weight"],
+    ]
+    files = []
+    for i, names in enumerate(layout):
+        path = tmp_path / f"model-{i:05d}.safetensors"
+        save_file({name: torch.zeros(1) for name in names}, path)
+        files.append(str(path))
+    unused = _draft_stub(confidence_head=object()).is_unused_checkpoint_weight
+
+    assert filter_safetensors_files_by_weight_name(files, unused) == files[1:]
+    # Without draft tensors the filter falls back to loading every shard.
+    assert filter_safetensors_files_by_weight_name(files[:1], unused) == files[:1]
